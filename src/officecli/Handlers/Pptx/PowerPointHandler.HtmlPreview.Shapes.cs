@@ -15,6 +15,38 @@ public partial class PowerPointHandler
     // ==================== Shape Rendering ====================
 
     /// <summary>
+    /// Whether watch may safely replace the shape's whole text value without
+    /// flattening mixed run or paragraph formatting. Multiple paragraphs are
+    /// allowed when their formatting is uniform, which keeps multiline editing
+    /// available while excluding genuinely rich text.
+    /// </summary>
+    private static bool IsInlineEditableTextShape(Shape shape)
+    {
+        var textBody = shape.TextBody;
+        if (textBody == null || string.IsNullOrWhiteSpace(GetShapeText(shape)))
+            return false;
+
+        // Fields and soft breaks have semantics that a shape-level text=
+        // replacement cannot round-trip faithfully.
+        if (textBody.Descendants<Drawing.Field>().Any()
+            || textBody.Descendants<Drawing.Break>().Any())
+            return false;
+
+        var paragraphs = textBody.Elements<Drawing.Paragraph>().ToList();
+        var runs = paragraphs.SelectMany(p => p.Elements<Drawing.Run>()).ToList();
+        if (paragraphs.Count == 0 || runs.Count == 0)
+            return false;
+
+        var firstRunProps = runs[0].RunProperties?.OuterXml ?? "";
+        if (runs.Any(r => !string.Equals(r.RunProperties?.OuterXml ?? "", firstRunProps, StringComparison.Ordinal)))
+            return false;
+
+        var firstParaProps = paragraphs[0].ParagraphProperties?.OuterXml ?? "";
+        return paragraphs.All(p => string.Equals(
+            p.ParagraphProperties?.OuterXml ?? "", firstParaProps, StringComparison.Ordinal));
+    }
+
+    /// <summary>
     /// Render a shape element to HTML. When called from a group, pass overridePos
     /// with the adjusted coordinates — the original element is NEVER modified.
     /// </summary>
@@ -39,6 +71,10 @@ public partial class PowerPointHandler
         }
 
         var dataPathAttr = string.IsNullOrEmpty(dataPath) ? "" : $" data-path=\"{HtmlEncode(dataPath)}\"";
+        var inlineEditableAttr = !suppressText && !string.IsNullOrEmpty(dataPath)
+            && IsInlineEditableTextShape(shape)
+            ? " data-inline-editable=\"pptx-text\""
+            : "";
         var xfrm = shape.ShapeProperties?.Transform2D;
 
         // Shape-level hyperlink → wrap rendered shape <div> in <a> for clickability in HTML preview.
@@ -560,7 +596,7 @@ public partial class PowerPointHandler
                     outerStyles.Add(s);
             }
             if (!string.IsNullOrEmpty(shapeHrefUrl)) outerStyles.Add("cursor:pointer");
-            sb.Append($"    <div class=\"{shapeClass}\"{dataPathAttr}{textWarpAttr} style=\"{string.Join(";", outerStyles)}\">");
+            sb.Append($"    <div class=\"{shapeClass}\"{dataPathAttr}{inlineEditableAttr}{textWarpAttr} style=\"{string.Join(";", outerStyles)}\">");
 
             // A gradient fill can't be expressed as a single SVG `fill` color
             // (CssSanitizeColor would reject "linear-gradient(...)" → transparent →
@@ -610,7 +646,7 @@ public partial class PowerPointHandler
             }
             // When wrapped in a link, add cursor:pointer to the shape <div> itself
             if (!string.IsNullOrEmpty(shapeHrefUrl)) outerStyles.Add("cursor:pointer");
-            sb.Append($"    <div class=\"{shapeClass}\"{dataPathAttr}{textWarpAttr} style=\"{string.Join(";", outerStyles)}\">");
+            sb.Append($"    <div class=\"{shapeClass}\"{dataPathAttr}{inlineEditableAttr}{textWarpAttr} style=\"{string.Join(";", outerStyles)}\">");
             // Fill layer (clipped). Emit even when the shape has no explicit fill
             // background so the clip-path silhouette is still present in the HTML
             // (a snip/clip shape with no fill must still show its clipped outline;
@@ -637,7 +673,7 @@ public partial class PowerPointHandler
         else
         {
             if (!string.IsNullOrEmpty(shapeHrefUrl)) styles.Add("cursor:pointer");
-            sb.Append($"    <div class=\"{shapeClass}\"{dataPathAttr}{textWarpAttr} style=\"{string.Join(";", styles)}\">");
+            sb.Append($"    <div class=\"{shapeClass}\"{dataPathAttr}{inlineEditableAttr}{textWarpAttr} style=\"{string.Join(";", styles)}\">");
         }
 
         // Text content. `suppressText` is set by RenderInheritedShapes for layout/master

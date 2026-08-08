@@ -266,6 +266,18 @@
                 'box-shadow:0 0 12px rgba(33,150,243,0.6) !important;' +
                 'z-index:1000;' +
             '}' +
+            '[data-inline-editable="pptx-text"]{cursor:text;}' +
+            '.officecli-pptx-text-editor{' +
+                'position:absolute;inset:0;width:100%;height:100%;z-index:4000;' +
+                'box-sizing:border-box;resize:none;overflow:auto;' +
+                'border:2px solid #2b579a;outline:none;' +
+                'background:rgba(255,255,255,0.97);color:#111;' +
+                'box-shadow:0 0 0 1px rgba(255,255,255,0.8),0 2px 10px rgba(43,87,154,0.35);' +
+            '}' +
+            '.officecli-pptx-text-editor.officecli-saving{opacity:0.72;cursor:wait;}' +
+            '.officecli-pptx-text-editor.officecli-error{' +
+                'border-color:#c62828;box-shadow:0 0 0 1px #fff,0 0 8px rgba(198,40,40,0.5);' +
+            '}' +
             '.officecli-mark{background:#ffeb3b;border-radius:2px;padding:0 1px;}' +
             '.officecli-mark-block{outline:2px dashed #ffc107;outline-offset:2px;}' +
             '.officecli-mark-stale{background:#e0e0e0 !important;opacity:0.55;text-decoration:line-through;}';
@@ -526,6 +538,7 @@
     function reapplyDecorations() {
         applySelectionToDom();
         applyMarks();
+        reapplyPptxTextEditor();
     }
 
     // Register the coupling hook so Layer 1 can call us after DOM mutations
@@ -755,6 +768,155 @@
             else if (ke.key === 'Escape') { ke.preventDefault(); cancel(); }
         });
         input.addEventListener('blur', commit);
+        e.preventDefault();
+        e.stopPropagation();
+    }, true);
+
+    // ===== Double-click inline editing (PowerPoint text shapes) =====
+    var _pptxTextEdit = null;
+
+    function pptxShapeText(target) {
+        var textRoot = target.querySelector('.shape-text');
+        if (!textRoot) return '';
+        var paragraphs = textRoot.querySelectorAll('.para');
+        if (!paragraphs.length) return textRoot.textContent || '';
+        return Array.prototype.map.call(paragraphs, function(p) {
+            return p.textContent || '';
+        }).join('\n');
+    }
+
+    function stylePptxTextEditor(input, target) {
+        var sample = target.querySelector('.shape-text .para span, .shape-text .para') || target;
+        var sampleStyle = getComputedStyle(sample);
+        var rootStyle = getComputedStyle(target.querySelector('.shape-text') || target);
+        input.style.fontFamily = sampleStyle.fontFamily;
+        input.style.fontSize = sampleStyle.fontSize;
+        input.style.fontWeight = sampleStyle.fontWeight;
+        input.style.fontStyle = sampleStyle.fontStyle;
+        input.style.lineHeight = sampleStyle.lineHeight;
+        input.style.textAlign = sampleStyle.textAlign;
+        input.style.padding = rootStyle.padding;
+    }
+
+    function attachPptxTextEditor(target, value) {
+        if (!target || !target.isConnected || !_pptxTextEdit) return;
+        var input = document.createElement('textarea');
+        input.className = 'officecli-pptx-text-editor';
+        input.value = value;
+        input.setAttribute('aria-label', 'Edit PowerPoint text');
+        input.setAttribute('title', 'Ctrl/Cmd+Enter: save · Escape: cancel');
+        stylePptxTextEditor(input, target);
+        target.appendChild(input);
+        _pptxTextEdit.target = target;
+        _pptxTextEdit.input = input;
+
+        input.addEventListener('keydown', function(ke) {
+            if ((ke.ctrlKey || ke.metaKey) && ke.key === 'Enter') {
+                ke.preventDefault();
+                commitPptxTextEdit();
+            } else if (ke.key === 'Escape') {
+                ke.preventDefault();
+                cancelPptxTextEdit();
+            }
+            ke.stopPropagation();
+        });
+        input.addEventListener('click', function(ce) { ce.stopPropagation(); });
+        input.addEventListener('dblclick', function(de) { de.stopPropagation(); });
+        input.addEventListener('blur', function() {
+            if (_pptxTextEdit && !_pptxTextEdit.cancelled && !_pptxTextEdit.saving)
+                commitPptxTextEdit();
+        });
+        input.focus();
+        input.select();
+    }
+
+    function beginPptxTextEdit(target) {
+        if (_pptxTextEdit) {
+            if (_pptxTextEdit.target === target) return;
+            commitPptxTextEdit();
+            if (_pptxTextEdit) return;
+        }
+        var path = target.getAttribute('data-path');
+        if (!path) return;
+        var value = pptxShapeText(target);
+        _pptxTextEdit = {
+            path: path,
+            original: value,
+            value: value,
+            target: target,
+            input: null,
+            saving: false,
+            cancelled: false
+        };
+        attachPptxTextEditor(target, value);
+    }
+
+    function cancelPptxTextEdit() {
+        if (!_pptxTextEdit) return;
+        _pptxTextEdit.cancelled = true;
+        if (_pptxTextEdit.input) _pptxTextEdit.input.remove();
+        _pptxTextEdit = null;
+    }
+
+    function commitPptxTextEdit() {
+        var edit = _pptxTextEdit;
+        if (!edit || edit.saving || !edit.input) return;
+        edit.value = edit.input.value;
+        if (edit.value === edit.original) {
+            edit.input.remove();
+            _pptxTextEdit = null;
+            return;
+        }
+
+        edit.saving = true;
+        edit.input.disabled = true;
+        edit.input.classList.remove('officecli-error');
+        edit.input.classList.add('officecli-saving');
+        edit.input.setAttribute('title', 'Saving…');
+
+        fetch('/api/send?json=1', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ command: 'set', path: edit.path, props: { text: edit.value } })
+        }).then(function(response) {
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            return response.json();
+        }).then(function(result) {
+            if (result && result.success === false)
+                throw new Error(result.message || 'Save failed');
+            if (_pptxTextEdit !== edit) return;
+            if (edit.input) edit.input.remove();
+            _pptxTextEdit = null;
+        }).catch(function(error) {
+            if (_pptxTextEdit !== edit) return;
+            edit.saving = false;
+            if (!edit.input || !edit.input.isConnected)
+                reapplyPptxTextEditor();
+            if (!edit.input) return;
+            edit.input.disabled = false;
+            edit.input.classList.remove('officecli-saving');
+            edit.input.classList.add('officecli-error');
+            edit.input.setAttribute('title', 'Save failed: ' + error.message + ' · Ctrl/Cmd+Enter to retry');
+            edit.input.focus();
+        });
+    }
+
+    function reapplyPptxTextEditor() {
+        var edit = _pptxTextEdit;
+        if (!edit || edit.saving || (edit.input && edit.input.isConnected)) return;
+        try {
+            var selector = '[data-path="' + edit.path.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"]' +
+                '[data-inline-editable="pptx-text"]';
+            var replacement = document.querySelector(selector);
+            if (replacement) attachPptxTextEditor(replacement, edit.value);
+        } catch (e) {}
+    }
+
+    document.addEventListener('dblclick', function(e) {
+        var target = e.target.closest('[data-inline-editable="pptx-text"][data-path]');
+        if (!target || e.target.closest('.officecli-pptx-text-editor')) return;
+        beginPptxTextEdit(target);
+        _lastInlineClickTime = Date.now();
         e.preventDefault();
         e.stopPropagation();
     }, true);
