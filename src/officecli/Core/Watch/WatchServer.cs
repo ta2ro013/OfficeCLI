@@ -2444,6 +2444,7 @@ internal class WatchServer : IDisposable
             if (json) psi.ArgumentList.Add("--json");
 
             string output = "";
+            bool commandSucceeded = false;
             using var proc = System.Diagnostics.Process.Start(psi);
             if (proc != null)
             {
@@ -2453,10 +2454,17 @@ internal class WatchServer : IDisposable
                 var drainErr = proc.StandardError.ReadToEndAsync(token);
                 output = await proc.StandardOutput.ReadToEndAsync(token);
                 await proc.WaitForExitAsync(token);
-                _ = await drainErr;
+                var errorOutput = await drainErr;
+                commandSucceeded = proc.ExitCode == 0;
+                if (!commandSucceeded && string.IsNullOrWhiteSpace(output))
+                    output = errorOutput;
                 // command auto-notifies watch via named pipe → SSE refresh
             }
-            await WriteCommEnvelopeAsync(stream, true, output.TrimEnd('\n', '\r'), token);
+            else
+            {
+                output = "Failed to start officecli child process";
+            }
+            await WriteCommEnvelopeAsync(stream, commandSucceeded, output.TrimEnd('\n', '\r'), token);
         }
         catch (System.Exception ex)
         {
